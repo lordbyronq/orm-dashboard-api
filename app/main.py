@@ -12,8 +12,9 @@ import os
 from datetime import datetime
 
 from .database import get_db, engine
-from .models import Base, Flight, Unit, User, SeverityLevel, FlightHazard
+from .models import Base, Flight, Unit, User, SeverityLevel, FlightHazard, CrewMember, FlightHistory
 from .config import settings
+from .auth.workos_auth import callback, login, logout, me, require_auth, AuthenticatedUser
 
 # Create tables with error handling
 try:
@@ -49,8 +50,30 @@ async def root():
         "version": "1.0.0",
         "description": "Secure backend for Commander's ORM Dashboard",
         "status": "operational",
+        "auth_enabled": settings.auth_enabled,
+        "auth_configured": settings.workos_auth_configured,
         "timestamp": datetime.utcnow().isoformat()
     }
+
+@app.get("/api/v1/auth/login")
+async def auth_login(response=Depends(login)):
+    """Start WorkOS AuthKit login."""
+    return response
+
+@app.get("/api/v1/auth/callback")
+async def auth_callback(response=Depends(callback)):
+    """Handle WorkOS AuthKit callback."""
+    return response
+
+@app.get("/api/v1/auth/me")
+async def auth_me(response=Depends(me)):
+    """Return the current authenticated user."""
+    return response
+
+@app.post("/api/v1/auth/logout")
+async def auth_logout(response=Depends(logout)):
+    """End the current WorkOS session."""
+    return response
 
 @app.get("/api/v1/health")
 async def health_check(db: Session = Depends(get_db)):
@@ -73,7 +96,8 @@ async def health_check(db: Session = Depends(get_db)):
 async def get_flights(
     limit: int = 50,
     unit_id: str = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_auth)
 ):
     """Get flights for dashboard with optional filtering"""
     query = db.query(Flight)
@@ -97,7 +121,9 @@ async def get_flights(
                 "is_approved": flight.is_approved,
                 "is_briefed": flight.is_briefed,
                 "crew_count": flight.crew_count,
-                "aircraft_commander": flight.aircraft_commander if not flight.is_pii_scrubbed else "[REDACTED]"
+                "aircraft_commander": flight.aircraft_commander if not flight.is_pii_scrubbed else "[REDACTED]",
+                "submitted_at": flight.submitted_at.isoformat() if flight.submitted_at else None,
+                "last_edited": flight.last_edited.isoformat() if flight.last_edited else None
             }
             for flight in flights
         ],
@@ -106,7 +132,10 @@ async def get_flights(
     }
 
 @app.get("/api/v1/units")
-async def get_units(db: Session = Depends(get_db)):
+async def get_units(
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_auth)
+):
     """Get available units for dashboard"""
     units = db.query(Unit).all()
 
@@ -128,7 +157,8 @@ async def get_units(db: Session = Depends(get_db)):
 async def get_metrics_summary(
     unit_id: str = None,
     days: int = 30,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_auth)
 ):
     """Get risk metrics summary for dashboard"""
     from datetime import timedelta
@@ -190,7 +220,8 @@ async def get_metrics_summary(
 async def get_risk_factors(
     unit_id: str = None,
     days: int = 30,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_auth)
 ):
     """Get aggregated risk factor statistics for histogram"""
     from datetime import timedelta
@@ -251,19 +282,321 @@ async def get_risk_factors(
         "timestamp": datetime.utcnow().isoformat()
     }
 
+@app.get("/api/v1/flights/{flight_id}")
+async def get_flight_detail(
+    flight_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_auth)
+):
+    """Get a single flight with submitted ORM detail for command review."""
+    flight = db.query(Flight).filter(Flight.id == flight_id).first()
+    if not flight:
+        raise HTTPException(status_code=404, detail="Flight not found")
+
+    hazards = db.query(FlightHazard).filter(
+        FlightHazard.flight_id == flight.id
+    ).order_by(FlightHazard.score.desc(), FlightHazard.hazard_name.asc()).all()
+
+    crew_members = db.query(CrewMember).filter(
+        CrewMember.flight_id == flight.id
+    ).order_by(CrewMember.total_score.desc(), CrewMember.name.asc()).all()
+
+    snapshot = flight.orm_matrix_snapshot or {}
+    approval_data = snapshot.get("approvalData", {})
+    unit = db.query(Unit).filter(Unit.id == flight.unit_id).first()
+
+    return {
+        "data": {
+            "id": flight.id,
+            "unit_id": flight.unit_id,
+            "unit_name": unit.name if unit else flight.unit_id,
+            "callsign": flight.callsign,
+            "aircraft_commander": flight.aircraft_commander if not flight.is_pii_scrubbed else "[REDACTED]",
+            "tail_number": flight.tail_number,
+            "aircraft_type": flight.aircraft_type,
+            "mission_type": flight.mission_type,
+            "flight_date": flight.flight_date.isoformat(),
+            "submitted_at": flight.submitted_at.isoformat() if flight.submitted_at else None,
+            "last_edited": flight.last_edited.isoformat() if flight.last_edited else None,
+            "template_version": flight.template_version,
+            "total_risk_score": flight.total_risk_score,
+            "risk_tier": flight.risk_tier.value,
+            "is_briefed": flight.is_briefed,
+            "is_approved": flight.is_approved,
+            "required_approval": flight.required_approval,
+            "approval_chain": approval_data.get("approvalChain", []),
+            "hazards": [
+                {
+                    "id": hazard.id,
+                    "hazard_id": hazard.hazard_id,
+                    "hazard_name": hazard.hazard_name,
+                    "selected_option_label": hazard.selected_option_label,
+                    "selected_severity": hazard.selected_severity.value if hazard.selected_severity else "low",
+                    "score": hazard.score,
+                    "snapshot": hazard.hazard_snapshot
+                }
+                for hazard in hazards
+            ],
+            "crew_members": [
+                {
+                    "id": member.id,
+                    "name": member.name if not flight.is_pii_scrubbed else "[REDACTED]",
+                    "position": member.position,
+                    "total_score": member.total_score,
+                    "risk_level": member.risk_level.value if member.risk_level else "low",
+                    "responses": member.responses
+                }
+                for member in crew_members
+            ],
+            "snapshot": snapshot
+        },
+        "timestamp": datetime.utcnow().isoformat()
+    }
+
 @app.post("/api/v1/orm/submit")
 async def submit_orm(
     orm_data: dict,
     db: Session = Depends(get_db)
 ):
     """
-    Submit ORM data from mobile app
-    This is a simplified version - will be enhanced with authentication and validation
+    Submit ORM data from mobile app and store in database
+    Parses structured ORM data from iORM mobile app and creates database records
+    Handles deduplication by updating existing flights with same callsign, date, and commander
     """
+    try:
+        flight_data = orm_data.get("flightData", {})
+        unit_data = orm_data.get("unitData", {})
+        risk_data = orm_data.get("riskData", {})
+        approval_data = orm_data.get("approvalData", {})
+        crew_data = orm_data.get("crewData", {})
+
+        # Map risk tier string to enum
+        risk_tier_mapping = {
+            "low": SeverityLevel.LOW,
+            "mild": SeverityLevel.LOW,
+            "medium": SeverityLevel.MEDIUM,
+            "moderate": SeverityLevel.MEDIUM,
+            "high": SeverityLevel.HIGH,
+            "severe": SeverityLevel.EXTREME,
+            "extreme": SeverityLevel.EXTREME
+        }
+
+        # Map severity string to enum
+        severity_mapping = {
+            "low": SeverityLevel.LOW,
+            "mild": SeverityLevel.LOW,
+            "medium": SeverityLevel.MEDIUM,
+            "moderate": SeverityLevel.MEDIUM,
+            "high": SeverityLevel.HIGH,
+            "severe": SeverityLevel.EXTREME,
+            "extreme": SeverityLevel.EXTREME
+        }
+
+        # Parse flight date
+        flight_date = datetime.fromisoformat(flight_data.get("flightDate", "").replace("Z", "+00:00"))
+
+        # Extract deduplication fields
+        callsign = flight_data.get("callsign", "")
+        aircraft_commander = flight_data.get("aircraftCommander", "")
+        unit_id = unit_data.get("unitId", "unknown_unit")
+        unit_name = unit_data.get("unitName") or unit_id
+        worksheet_version = str(unit_data.get("worksheetVersion", "1.0"))
+        submitted_at = datetime.fromisoformat(approval_data.get("submissionDate", datetime.utcnow().isoformat()).replace("Z", "+00:00"))
+        risk_tier_key = str(risk_data.get("riskTier", "low")).lower()
+
+        # Mobile submissions are the source of truth for demo data. Ensure the
+        # unit exists so dashboard filters and future joins work immediately.
+        unit = db.query(Unit).filter(Unit.id == unit_id).first()
+        if unit:
+            unit.name = unit_name
+            unit.last_updated = datetime.utcnow()
+        else:
+            db.add(Unit(
+                id=unit_id,
+                name=unit_name,
+                last_updated=datetime.utcnow()
+            ))
+
+        # Check for existing flight with same callsign, date, and commander
+        from datetime import timedelta
+        date_start = flight_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        date_end = date_start + timedelta(days=1)
+
+        existing_flight = db.query(Flight).filter(
+            Flight.callsign == callsign,
+            Flight.flight_date >= date_start,
+            Flight.flight_date < date_end,
+            Flight.aircraft_commander == aircraft_commander,
+            Flight.unit_id == unit_id
+        ).first()
+
+        if existing_flight:
+            # Update existing flight - capture previous state for history
+            previous_values = {
+                "total_risk_score": existing_flight.total_risk_score,
+                "risk_tier": existing_flight.risk_tier.value,
+                "is_briefed": existing_flight.is_briefed,
+                "is_approved": existing_flight.is_approved,
+                "last_edited": existing_flight.last_edited.isoformat() if existing_flight.last_edited else None,
+                "crew_count": existing_flight.crew_count
+            }
+
+            # Update flight with new data
+            existing_flight.total_risk_score = risk_data.get("totalScore", 0)
+            existing_flight.risk_tier = risk_tier_mapping.get(risk_tier_key, SeverityLevel.LOW)
+            existing_flight.crew_count = crew_data.get("crewCount", 0)
+            existing_flight.is_briefed = approval_data.get("isBriefed", False)
+            existing_flight.is_approved = approval_data.get("isApproved", False)
+            existing_flight.last_edited = datetime.utcnow()
+            existing_flight.template_version = worksheet_version
+            existing_flight.submitted_at = submitted_at
+            existing_flight.orm_matrix_snapshot = orm_data
+
+            # Capture new values for history
+            new_values = {
+                "total_risk_score": existing_flight.total_risk_score,
+                "risk_tier": existing_flight.risk_tier.value,
+                "is_briefed": existing_flight.is_briefed,
+                "is_approved": existing_flight.is_approved,
+                "last_edited": existing_flight.last_edited.isoformat(),
+                "crew_count": existing_flight.crew_count
+            }
+
+            # Create history record
+            flight_history = FlightHistory(
+                flight_id=existing_flight.id,
+                changed_by=aircraft_commander,  # Using AC as the actor for now
+                change_type="updated",
+                change_description=f"Flight {callsign} updated via mobile app submission",
+                previous_values=previous_values,
+                new_values=new_values,
+                flight_snapshot=orm_data
+            )
+            db.add(flight_history)
+
+            # Delete existing hazards and crew to replace with new data
+            db.query(FlightHazard).filter(FlightHazard.flight_id == existing_flight.id).delete()
+            db.query(CrewMember).filter(CrewMember.flight_id == existing_flight.id).delete()
+
+            flight = existing_flight
+            action = "updated"
+
+        else:
+            # Create new flight record
+            new_flight = Flight(
+                unit_id=unit_id,
+                flight_date=flight_date,
+                aircraft_commander=aircraft_commander,
+                callsign=callsign,
+                tail_number=flight_data.get("tailNumber", ""),
+                aircraft_type=flight_data.get("aircraftType", ""),
+                mission_type=flight_data.get("missionType", "Training"),
+                total_risk_score=risk_data.get("totalScore", 0),
+                risk_tier=risk_tier_mapping.get(risk_tier_key, SeverityLevel.LOW),
+                crew_count=crew_data.get("crewCount", 0),
+                is_briefed=approval_data.get("isBriefed", False),
+                is_approved=approval_data.get("isApproved", False),
+                template_version=worksheet_version,
+                submitted_at=submitted_at,
+                orm_matrix_snapshot=orm_data  # Store complete ORM data as snapshot
+            )
+
+            db.add(new_flight)
+            db.flush()  # Get the flight ID
+
+            # Create history record for new flight
+            flight_history = FlightHistory(
+                flight_id=new_flight.id,
+                changed_by=aircraft_commander,
+                change_type="created",
+                change_description=f"Flight {callsign} created via mobile app submission",
+                previous_values=None,
+                new_values={
+                    "total_risk_score": new_flight.total_risk_score,
+                    "risk_tier": new_flight.risk_tier.value,
+                    "is_briefed": new_flight.is_briefed,
+                    "is_approved": new_flight.is_approved,
+                    "crew_count": new_flight.crew_count
+                },
+                flight_snapshot=orm_data
+            )
+            db.add(flight_history)
+
+            flight = new_flight
+            action = "created"
+
+        # Create/recreate hazard records
+        for hazard in risk_data.get("hazards", []):
+            flight_hazard = FlightHazard(
+                flight_id=flight.id,
+                hazard_id=f"hazard_{hazard.get('hazardName', '').lower().replace(' ', '_')}",
+                hazard_name=hazard.get("hazardName", ""),
+                selected_option_label=hazard.get("selectedOptionText"),
+                selected_severity=severity_mapping.get(str(hazard.get("selectedSeverity", "low")).lower(), SeverityLevel.LOW),
+                score=hazard.get("score", 0),
+                hazard_snapshot=hazard
+            )
+            db.add(flight_hazard)
+
+        # Create/recreate crew member records
+        for crew_member in crew_data.get("crewMembers", []):
+            crew_record = CrewMember(
+                flight_id=flight.id,
+                name=crew_member.get("name", ""),
+                total_score=crew_member.get("riskScore", 0),
+                risk_level=SeverityLevel.HIGH if crew_member.get("hasHighRiskFactors", False) else SeverityLevel.LOW,
+                responses=crew_member  # Store complete crew data
+            )
+            db.add(crew_record)
+
+        # Commit all changes
+        db.commit()
+
+        return {
+            "message": f"ORM data successfully {action}",
+            "status": "success",
+            "action": action,
+            "flight_id": flight.id,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Failed to process ORM data: {str(e)}")
+
+@app.get("/api/v1/flights/{flight_id}/history")
+async def get_flight_history(
+    flight_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(require_auth)
+):
+    """Get change history for a specific flight"""
+    # Verify flight exists
+    flight = db.query(Flight).filter(Flight.id == flight_id).first()
+    if not flight:
+        raise HTTPException(status_code=404, detail="Flight not found")
+
+    # Get history records
+    history = db.query(FlightHistory).filter(
+        FlightHistory.flight_id == flight_id
+    ).order_by(FlightHistory.changed_at.desc()).all()
+
     return {
-        "message": "ORM submission received",
-        "status": "success",
-        "data": orm_data,
+        "flight_id": flight_id,
+        "flight_callsign": flight.callsign,
+        "history": [
+            {
+                "id": record.id,
+                "changed_at": record.changed_at.isoformat(),
+                "changed_by": record.changed_by,
+                "change_type": record.change_type,
+                "change_description": record.change_description,
+                "previous_values": record.previous_values,
+                "new_values": record.new_values
+            }
+            for record in history
+        ],
+        "total_changes": len(history),
         "timestamp": datetime.utcnow().isoformat()
     }
 

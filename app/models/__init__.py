@@ -3,7 +3,7 @@ SQLAlchemy models for ORM Dashboard API
 """
 
 from .base import Base
-from .flight import Flight, FlightHazard, CrewMember
+from .flight import Flight, FlightHazard, CrewMember, FlightHistory
 from .unit import Unit
 from .user import User, UserRole
 from .audit import AuditEvent
@@ -14,6 +14,7 @@ __all__ = [
     "Flight",
     "FlightHazard",
     "CrewMember",
+    "FlightHistory",
     "Unit",
     "User",
     "UserRole",

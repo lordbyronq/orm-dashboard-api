@@ -112,3 +112,32 @@ class CrewMember(Base):
         Index('idx_crew_flight_id', 'flight_id'),
         Index('idx_crew_risk_level', 'risk_level'),
     )
+
+class FlightHistory(Base):
+    __tablename__ = "flight_history"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    flight_id = Column(String, ForeignKey("flights.id"), nullable=False)
+
+    # Change tracking
+    changed_at = Column(DateTime, default=datetime.utcnow)
+    changed_by = Column(String)  # Actor who made the change
+    change_type = Column(String, nullable=False)  # 'created', 'updated', 'approved', etc.
+    change_description = Column(String)  # Human-readable description of changes
+
+    # Snapshot of previous values
+    previous_values = Column(JSON)  # Previous state before change
+    new_values = Column(JSON)  # New state after change
+
+    # Full flight snapshot at time of change
+    flight_snapshot = Column(JSON)  # Complete flight data at this point in time
+
+    # Relationships
+    flight = relationship("Flight")
+
+    # Indexes
+    __table_args__ = (
+        Index('idx_flight_history_flight_id', 'flight_id'),
+        Index('idx_flight_history_changed_at', 'changed_at'),
+        Index('idx_flight_history_change_type', 'change_type'),
+    )

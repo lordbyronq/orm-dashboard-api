@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from app.database import SessionLocal, engine
-from app.models import Base, Flight, Unit, User, UserRole, SeverityLevel
+from app.models import Base, Flight, Unit, User, UserRole, SeverityLevel, FlightHazard
 
 def create_tables():
     """Create all database tables"""
@@ -167,9 +167,78 @@ def create_sample_data():
             if not existing:
                 db.add(flight)
 
+        # Commit flights first so they get IDs
+        db.commit()
+
+        # Add realistic flight hazard data for each flight
+        risk_factors = [
+            ("weather_conditions", "Weather Conditions"),
+            ("equipment_malfunction", "Equipment Malfunction"),
+            ("crew_fatigue", "Crew Fatigue"),
+            ("complex_airspace", "Complex Airspace"),
+            ("night_operations", "Night Operations"),
+            ("maintenance_issues", "Maintenance Issues"),
+            ("communication_problems", "Communication Problems"),
+            ("formation_flying", "Formation Flying"),
+            ("combat_environment", "Combat Environment"),
+            ("technical_systems", "Technical Systems"),
+            ("human_factors", "Human Factors"),
+            ("environmental_hazards", "Environmental Hazards")
+        ]
+
+        for flight in sample_flights:
+            # Generate 3-8 random hazards per flight
+            import random
+            num_hazards = random.randint(3, 8)
+            selected_factors = random.sample(risk_factors, num_hazards)
+
+            for hazard_id, hazard_name in selected_factors:
+                # Distribute severity levels realistically based on flight risk tier
+                if flight.risk_tier == SeverityLevel.LOW:
+                    severity_weights = [0.7, 0.25, 0.05, 0.0]  # mostly low/medium
+                elif flight.risk_tier == SeverityLevel.MEDIUM:
+                    severity_weights = [0.4, 0.4, 0.15, 0.05]  # balanced
+                elif flight.risk_tier == SeverityLevel.HIGH:
+                    severity_weights = [0.2, 0.3, 0.4, 0.1]   # more high/extreme
+                else:  # EXTREME
+                    severity_weights = [0.1, 0.2, 0.4, 0.3]   # highest risks
+
+                severities = [SeverityLevel.LOW, SeverityLevel.MEDIUM, SeverityLevel.HIGH, SeverityLevel.EXTREME]
+                selected_severity = random.choices(severities, weights=severity_weights)[0]
+
+                # Generate score based on severity
+                severity_scores = {
+                    SeverityLevel.LOW: random.randint(1, 3),
+                    SeverityLevel.MEDIUM: random.randint(4, 6),
+                    SeverityLevel.HIGH: random.randint(7, 9),
+                    SeverityLevel.EXTREME: random.randint(10, 12)
+                }
+
+                hazard = FlightHazard(
+                    id=str(uuid.uuid4()),
+                    flight_id=flight.id,
+                    hazard_id=hazard_id,
+                    hazard_name=hazard_name,
+                    selected_severity=selected_severity,
+                    score=severity_scores[selected_severity],
+                    selected_option_id=f"{hazard_id}_option_{selected_severity.value}",
+                    selected_option_label=f"{selected_severity.value.title()} Risk Option",
+                    hazard_snapshot={
+                        "category": "Mission Planning",
+                        "question": f"Assess {hazard_name.lower()} risk level",
+                        "options": [
+                            {"id": f"{hazard_id}_option_low", "label": "Low Risk", "severity": "low", "points": 1},
+                            {"id": f"{hazard_id}_option_medium", "label": "Medium Risk", "severity": "medium", "points": 5},
+                            {"id": f"{hazard_id}_option_high", "label": "High Risk", "severity": "high", "points": 8},
+                            {"id": f"{hazard_id}_option_extreme", "label": "Extreme Risk", "severity": "extreme", "points": 11}
+                        ]
+                    }
+                )
+                db.add(hazard)
+
         db.commit()
         print("✅ Sample data created successfully")
-        print(f"📊 Created {len(units)} units, 1 admin user, and {len(sample_flights)} sample flights")
+        print(f"📊 Created {len(units)} units, 1 admin user, {len(sample_flights)} sample flights, and flight hazards")
 
     except Exception as e:
         db.rollback()

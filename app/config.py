@@ -17,8 +17,24 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
 
+    # WorkOS AuthKit
+    # Keep these in .env or deployment-managed secrets. Never commit real values.
+    auth_enabled: bool = False
+    workos_api_key: str = ""
+    workos_client_id: str = ""
+    workos_cookie_password: str = ""
+    workos_redirect_uri: str = "http://localhost:8000/api/v1/auth/callback"
+    workos_post_login_redirect: str = "http://localhost:3000/current"
+    workos_post_logout_redirect: str = "http://localhost:3000/"
+    workos_cookie_name: str = "wos_session"
+
     # CORS - Accept string or list to handle Railway environment variables
-    allowed_origins: Union[str, List[str]] = ["http://localhost:3000", "http://localhost:3001"]
+    allowed_origins: Union[str, List[str]] = [
+        "http://localhost:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:3001",
+    ]
 
     @field_validator('allowed_origins')
     @classmethod
@@ -31,6 +47,15 @@ class Settings(BaseSettings):
     # Application
     environment: str = "development"
     sql_debug: bool = False
+
+    @property
+    def workos_auth_configured(self) -> bool:
+        return all([
+            self.workos_api_key,
+            self.workos_client_id,
+            self.workos_cookie_password,
+            self.workos_redirect_uri
+        ])
 
     # Server
     port: int = 8000

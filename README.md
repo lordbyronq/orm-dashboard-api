@@ -94,6 +94,45 @@ SQL_DEBUG=false
 ENVIRONMENT=development
 ```
 
+## WorkOS AuthKit
+
+The dashboard API supports WorkOS AuthKit without committing secrets. Store real
+values in `orm-dashboard-api/.env` for local development or in your deployment
+provider's secret manager for production. `.env` and `.env.*` are git-ignored.
+
+```bash
+AUTH_ENABLED=true
+WORKOS_API_KEY=sk_live_or_staging_value
+WORKOS_CLIENT_ID=client_value
+WORKOS_COOKIE_PASSWORD=<32+ character random secret>
+WORKOS_REDIRECT_URI=http://localhost:8000/api/v1/auth/callback
+WORKOS_POST_LOGIN_REDIRECT=http://localhost:3000/current
+WORKOS_POST_LOGOUT_REDIRECT=http://localhost:3000/
+```
+
+Generate the cookie password locally:
+
+```bash
+openssl rand -base64 32
+```
+
+Configure these URLs in the WorkOS Dashboard:
+
+- Redirect URI: `http://localhost:8000/api/v1/auth/callback`
+- Sign-in endpoint: `http://localhost:8000/api/v1/auth/login`
+- Sign-out redirect: `http://localhost:3000/`
+
+Auth endpoints:
+
+- `GET /api/v1/auth/login` starts the WorkOS hosted AuthKit flow.
+- `GET /api/v1/auth/callback` exchanges the WorkOS code for a sealed session cookie.
+- `GET /api/v1/auth/me` returns the current authenticated user.
+- `POST /api/v1/auth/logout` clears the local session and redirects through WorkOS logout.
+
+When `AUTH_ENABLED=true` and WorkOS is configured, dashboard read routes require
+the WorkOS session cookie. Mobile ORM submission remains user-initiated from the
+iOS app and is not tied to dashboard browser login.
+
 ## Database Schema
 
 ### Core Tables
@@ -152,9 +191,13 @@ Built with:
 
 ### Mobile App Integration
 The iORM mobile app submits completed, approved ORM sheets via `POST /api/v1/orm/submit` with:
-- Unit authentication
-- Approved ORM data only
-- Automatic data validation
+- Flight, unit, and template metadata
+- Risk score and selected hazards
+- Approval/briefing status
+- Crew risk summary
+
+For local simulator demos, set the iOS app's Dashboard API URL to `http://localhost:8000`.
+For physical devices, use the Mac's LAN IP and run the API on a reachable host address.
 
 ### Dashboard Integration
 The Next.js dashboard consumes data via REST APIs with:
