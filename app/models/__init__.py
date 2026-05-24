@@ -8,6 +8,7 @@ from .unit import Unit
 from .user import User, UserRole
 from .audit import AuditEvent
 from .enums import SeverityLevel
+from .ingest_key import IngestKey
 
 __all__ = [
     "Base",
@@ -19,5 +20,6 @@ __all__ = [
     "User",
     "UserRole",
     "AuditEvent",
-    "SeverityLevel"
+    "SeverityLevel",
+    "IngestKey",
 ]
