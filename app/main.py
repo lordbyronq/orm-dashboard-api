@@ -5,6 +5,7 @@ Secure backend for Commander's Dashboard - companion to iORM mobile app
 
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from typing import List
@@ -16,7 +17,7 @@ from .database import get_db, engine
 from .models import Base, Flight, Unit, User, SeverityLevel, FlightHazard, CrewMember, FlightHistory
 from .config import settings
 from .auth.workos_auth import callback, login, logout, me, require_auth, AuthenticatedUser
-from .auth.ingest_key import require_ingest_key
+from .auth.ingest_key import require_ingest_key, verify_ingest_key
 from .auth.pii_scrub import REDACTED_MARKER, scrub_pii_field
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,37 @@ async def auth_me(response=Depends(me)):
 async def auth_logout(response=Depends(logout)):
     """End the current WorkOS session."""
     return response
+
+class VerifyKeyRequest(BaseModel):
+    """BE-4: body for POST /api/v1/units/verify-key."""
+    key: str
+
+
+@app.post("/api/v1/units/verify-key")
+async def verify_unit_key(
+    body: VerifyKeyRequest,
+    db: Session = Depends(get_db),
+):
+    """Verify a per-Unit ingest key from the iPad's Unit Setup flow (CL-3).
+
+    Returns the Unit identity the key resolves to so the device can display
+    "Activated — {unit_name}" and persist (unit_id, unit_name) alongside the
+    key in Keychain. Returns 401 for missing, malformed, unknown, or revoked
+    keys. Rate-limiting is intentionally deferred to BE-5 (one shared
+    primitive across the two write endpoints).
+    """
+    unit = verify_ingest_key(db, body.key)
+    if unit is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid ingest key",
+        )
+    return {
+        "unit_id": unit.id,
+        "unit_name": unit.name,
+        "verified_at": datetime.utcnow().isoformat(),
+    }
+
 
 @app.get("/api/v1/health")
 async def health_check(db: Session = Depends(get_db)):
