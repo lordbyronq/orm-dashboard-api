@@ -13,8 +13,10 @@ from datetime import datetime
 from typing import Optional
 
 import bcrypt
+from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.database import get_db
 from app.models import IngestKey, Unit
 
 KEY_PREFIX = "iuk_live_"
@@ -69,3 +71,35 @@ def verify_ingest_key(db: Session, plaintext: str) -> Optional[Unit]:
         if bcrypt.checkpw(plaintext_bytes, key.key_hash.encode("utf-8")):
             return key.unit
     return None
+
+
+_BEARER_PREFIX = "Bearer "
+
+
+async def require_ingest_key(
+    authorization: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+) -> Unit:
+    """FastAPI dependency: verify an ingest key from ``Authorization: Bearer …``.
+
+    Returns the Unit owning the verified key. Raises 401 if the header is
+    missing, malformed, points at no active key, or points at a revoked key.
+    """
+    if not authorization or not authorization.startswith(_BEARER_PREFIX):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Ingest key required",
+        )
+    plaintext = authorization[len(_BEARER_PREFIX):].strip()
+    if not plaintext:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Ingest key required",
+        )
+    unit = verify_ingest_key(db, plaintext)
+    if unit is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid ingest key",
+        )
+    return unit

@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from typing import List
+import logging
 import os
 from datetime import datetime
 
@@ -15,6 +16,9 @@ from .database import get_db, engine
 from .models import Base, Flight, Unit, User, SeverityLevel, FlightHazard, CrewMember, FlightHistory
 from .config import settings
 from .auth.workos_auth import callback, login, logout, me, require_auth, AuthenticatedUser
+from .auth.ingest_key import require_ingest_key
+
+logger = logging.getLogger(__name__)
 
 # Create tables with error handling
 try:
@@ -356,12 +360,17 @@ async def get_flight_detail(
 @app.post("/api/v1/orm/submit")
 async def submit_orm(
     orm_data: dict,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    ingest_unit: Unit = Depends(require_ingest_key),
 ):
     """
-    Submit ORM data from mobile app and store in database
-    Parses structured ORM data from iORM mobile app and creates database records
-    Handles deduplication by updating existing flights with same callsign, date, and commander
+    Submit ORM data from mobile app and store in database.
+
+    Requires a per-Unit ingest key via ``Authorization: Bearer …``. The
+    persisted ``unit_id`` is taken from the key's Unit, not from the payload —
+    a mismatch is tolerated for backwards compatibility but logged as a warning.
+    Handles deduplication by updating existing flights with same callsign, date,
+    and commander (scoped to the key's Unit).
     """
     try:
         flight_data = orm_data.get("flightData", {})
@@ -395,11 +404,20 @@ async def submit_orm(
         # Parse flight date
         flight_date = datetime.fromisoformat(flight_data.get("flightDate", "").replace("Z", "+00:00"))
 
-        # Extract deduplication fields
+        # Extract deduplication fields. unit_id is authoritatively the Unit
+        # owning the ingest key — the client's unitData.unitId is advisory.
         callsign = flight_data.get("callsign", "")
         aircraft_commander = flight_data.get("aircraftCommander", "")
-        unit_id = unit_data.get("unitId", "unknown_unit")
-        unit_name = unit_data.get("unitName") or unit_id
+        payload_unit_id = unit_data.get("unitId")
+        if payload_unit_id and payload_unit_id != ingest_unit.id:
+            logger.warning(
+                "unit_id mismatch on submit: payload=%s, ingest_key.unit=%s; "
+                "using key's unit",
+                payload_unit_id,
+                ingest_unit.id,
+            )
+        unit_id = ingest_unit.id
+        unit_name = unit_data.get("unitName") or ingest_unit.name or unit_id
         worksheet_version = str(unit_data.get("worksheetVersion", "1.0"))
         submitted_at = datetime.fromisoformat(approval_data.get("submissionDate", datetime.utcnow().isoformat()).replace("Z", "+00:00"))
         risk_tier_key = str(risk_data.get("riskTier", "low")).lower()
