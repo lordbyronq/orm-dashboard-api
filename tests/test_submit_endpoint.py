@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.auth.ingest_key import mint_ingest_key
-from app.models import Flight, Unit
+from app.models import CrewMember, Flight, PIIVault, Unit
 
 
 def _valid_submit_payload(payload_unit_id: str = "ea37b_55ecg") -> dict:
@@ -77,6 +77,96 @@ async def test_submit_with_revoked_key_returns_401(
         headers={"Authorization": f"Bearer {cleartext}"},
     )
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_submit_redacts_aircraft_commander(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    payload = _valid_submit_payload(payload_unit_id=sample_unit.id)
+    payload["flightData"]["aircraftCommander"] = "Capt PII-Sensitive Name"
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=payload,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.callsign == "TEST01").one()
+    assert flight.aircraft_commander == "[REDACTED]"
+    assert flight.is_pii_scrubbed is True
+    # The raw value should be retrievable via pii_vault (as a hash), not the flights row.
+    assert (
+        db_session.query(PIIVault)
+        .filter(
+            PIIVault.flight_id == flight.id,
+            PIIVault.field_name == "aircraft_commander",
+        )
+        .count()
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_redacts_tail_number(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    payload = _valid_submit_payload(payload_unit_id=sample_unit.id)
+    payload["flightData"]["tailNumber"] = "AF1-12345"
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=payload,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.callsign == "TEST01").one()
+    assert flight.tail_number == "[REDACTED]"
+    assert (
+        db_session.query(PIIVault)
+        .filter(
+            PIIVault.flight_id == flight.id,
+            PIIVault.field_name == "tail_number",
+        )
+        .count()
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_redacts_crew_member_names(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    payload = _valid_submit_payload(payload_unit_id=sample_unit.id)
+    payload["crewData"] = {
+        "crewCount": 2,
+        "crewMembers": [
+            {"name": "Lt Alice Real", "riskScore": 3, "hasHighRiskFactors": False},
+            {"name": "Cpt Bob Actual", "riskScore": 5, "hasHighRiskFactors": True},
+        ],
+    }
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=payload,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.callsign == "TEST01").one()
+    crew = db_session.query(CrewMember).filter(CrewMember.flight_id == flight.id).all()
+    assert len(crew) == 2
+    assert all(member.name == "[REDACTED]" for member in crew), \
+        f"Expected all crew names redacted; got {[m.name for m in crew]}"
+    # Two vault rows for crew names (one per member, history-style)
+    assert (
+        db_session.query(PIIVault)
+        .filter(
+            PIIVault.flight_id == flight.id,
+            PIIVault.field_name == "crew_member_name",
+        )
+        .count()
+        == 2
+    )
 
 
 @pytest.mark.asyncio

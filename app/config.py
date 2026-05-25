@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     environment: str = "development"
     sql_debug: bool = False
 
+    # PII scrub pepper for HMAC-SHA-256 — BE-3. A non-empty value is REQUIRED
+    # for /api/v1/orm/submit to succeed (the scrub helper raises otherwise).
+    # In production this must be a long random secret managed by Railway env.
+    pii_hash_pepper: str = ""
+
     @property
     def workos_auth_configured(self) -> bool:
         return all([

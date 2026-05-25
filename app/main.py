@@ -17,6 +17,7 @@ from .models import Base, Flight, Unit, User, SeverityLevel, FlightHazard, CrewM
 from .config import settings
 from .auth.workos_auth import callback, login, logout, me, require_auth, AuthenticatedUser
 from .auth.ingest_key import require_ingest_key
+from .auth.pii_scrub import REDACTED_MARKER, scrub_pii_field
 
 logger = logging.getLogger(__name__)
 
@@ -435,16 +436,23 @@ async def submit_orm(
                 last_updated=datetime.utcnow()
             ))
 
-        # Check for existing flight with same callsign, date, and commander
+        # Check for existing flight with same callsign + date + unit.
+        # BE-3: aircraft_commander is intentionally NOT part of the dedup key —
+        # it is scrubbed to "[REDACTED]" on first submit and so cannot be
+        # equality-matched on subsequent submits. callsign+date+unit is enough
+        # in practice (a single callsign in a Unit on a given day = same Flight).
         from datetime import timedelta
         date_start = flight_date.replace(hour=0, minute=0, second=0, microsecond=0)
         date_end = date_start + timedelta(days=1)
+
+        # Capture raw PII before scrubbing — we need it to write pii_vault rows.
+        raw_aircraft_commander = aircraft_commander
+        raw_tail_number = flight_data.get("tailNumber", "")
 
         existing_flight = db.query(Flight).filter(
             Flight.callsign == callsign,
             Flight.flight_date >= date_start,
             Flight.flight_date < date_end,
-            Flight.aircraft_commander == aircraft_commander,
             Flight.unit_id == unit_id
         ).first()
 
@@ -480,10 +488,11 @@ async def submit_orm(
                 "crew_count": existing_flight.crew_count
             }
 
-            # Create history record
+            # Create history record. changed_by is the submitting Unit's id
+            # (BE-3: aircraft_commander is PII; we don't store it as the actor).
             flight_history = FlightHistory(
                 flight_id=existing_flight.id,
-                changed_by=aircraft_commander,  # Using AC as the actor for now
+                changed_by=ingest_unit.id,
                 change_type="updated",
                 change_description=f"Flight {callsign} updated via mobile app submission",
                 previous_values=previous_values,
@@ -491,6 +500,24 @@ async def submit_orm(
                 flight_snapshot=orm_data
             )
             db.add(flight_history)
+
+            # BE-3: store HMAC of the freshly-submitted PII values into pii_vault.
+            # existing_flight.aircraft_commander / tail_number stay "[REDACTED]" from
+            # the first submit; pii_vault accumulates a row per submit (history).
+            if raw_aircraft_commander:
+                scrub_pii_field(
+                    db,
+                    flight_id=existing_flight.id,
+                    field_name="aircraft_commander",
+                    raw_value=raw_aircraft_commander,
+                )
+            if raw_tail_number:
+                scrub_pii_field(
+                    db,
+                    flight_id=existing_flight.id,
+                    field_name="tail_number",
+                    raw_value=raw_tail_number,
+                )
 
             # Delete existing hazards and crew to replace with new data
             db.query(FlightHazard).filter(FlightHazard.flight_id == existing_flight.id).delete()
@@ -500,13 +527,15 @@ async def submit_orm(
             action = "updated"
 
         else:
-            # Create new flight record
+            # Create new flight record. aircraft_commander and tail_number are
+            # stored as REDACTED_MARKER from the start; the raw values go to
+            # pii_vault below (BE-3).
             new_flight = Flight(
                 unit_id=unit_id,
                 flight_date=flight_date,
-                aircraft_commander=aircraft_commander,
+                aircraft_commander=REDACTED_MARKER,
                 callsign=callsign,
-                tail_number=flight_data.get("tailNumber", ""),
+                tail_number=REDACTED_MARKER,
                 aircraft_type=flight_data.get("aircraftType", ""),
                 mission_type=flight_data.get("missionType", "Training"),
                 total_risk_score=risk_data.get("totalScore", 0),
@@ -516,16 +545,37 @@ async def submit_orm(
                 is_approved=approval_data.get("isApproved", False),
                 template_version=worksheet_version,
                 submitted_at=submitted_at,
-                orm_matrix_snapshot=orm_data  # Store complete ORM data as snapshot
+                is_pii_scrubbed=True,
+                # NOTE: orm_matrix_snapshot still receives the raw payload, which
+                # contains the raw PII strings. Scrubbing the JSON blob is left
+                # to a follow-up ticket; the public read columns are already safe.
+                orm_matrix_snapshot=orm_data
             )
 
             db.add(new_flight)
             db.flush()  # Get the flight ID
 
-            # Create history record for new flight
+            # BE-3: write HMAC of the raw PII values into pii_vault.
+            if raw_aircraft_commander:
+                scrub_pii_field(
+                    db,
+                    flight_id=new_flight.id,
+                    field_name="aircraft_commander",
+                    raw_value=raw_aircraft_commander,
+                )
+            if raw_tail_number:
+                scrub_pii_field(
+                    db,
+                    flight_id=new_flight.id,
+                    field_name="tail_number",
+                    raw_value=raw_tail_number,
+                )
+
+            # Create history record for new flight. changed_by is the submitting
+            # Unit's id (not aircraft_commander, which would be PII).
             flight_history = FlightHistory(
                 flight_id=new_flight.id,
-                changed_by=aircraft_commander,
+                changed_by=ingest_unit.id,
                 change_type="created",
                 change_description=f"Flight {callsign} created via mobile app submission",
                 previous_values=None,
@@ -536,6 +586,8 @@ async def submit_orm(
                     "is_approved": new_flight.is_approved,
                     "crew_count": new_flight.crew_count
                 },
+                # NOTE: flight_snapshot still receives the raw payload. Same
+                # follow-up ticket as orm_matrix_snapshot above.
                 flight_snapshot=orm_data
             )
             db.add(flight_history)
@@ -556,14 +608,27 @@ async def submit_orm(
             )
             db.add(flight_hazard)
 
-        # Create/recreate crew member records
+        # Create/recreate crew member records. BE-3: each crew member's raw
+        # name is hashed into pii_vault, and the stored CrewMember.name is
+        # REDACTED_MARKER.
         for crew_member in crew_data.get("crewMembers", []):
+            raw_crew_name = crew_member.get("name", "")
+            if raw_crew_name:
+                scrub_pii_field(
+                    db,
+                    flight_id=flight.id,
+                    field_name="crew_member_name",
+                    raw_value=raw_crew_name,
+                )
             crew_record = CrewMember(
                 flight_id=flight.id,
-                name=crew_member.get("name", ""),
+                name=REDACTED_MARKER if raw_crew_name else "",
                 total_score=crew_member.get("riskScore", 0),
                 risk_level=SeverityLevel.HIGH if crew_member.get("hasHighRiskFactors", False) else SeverityLevel.LOW,
-                responses=crew_member  # Store complete crew data
+                # NOTE: responses receives the raw crew_member dict (which still
+                # contains the raw name). Scrubbing the JSON blob is left to a
+                # follow-up ticket; the public name column is already safe.
+                responses=crew_member
             )
             db.add(crew_record)
 

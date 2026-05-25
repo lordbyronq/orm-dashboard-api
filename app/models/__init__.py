@@ -9,6 +9,7 @@ from .user import User, UserRole
 from .audit import AuditEvent
 from .enums import SeverityLevel
 from .ingest_key import IngestKey
+from .pii_vault import PIIVault
 
 __all__ = [
     "Base",
@@ -22,4 +23,5 @@ __all__ = [
     "AuditEvent",
     "SeverityLevel",
     "IngestKey",
+    "PIIVault",
 ]

@@ -18,6 +18,10 @@ import os
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 os.environ.setdefault("AUTH_ENABLED", "false")
 os.environ.setdefault("ENVIRONMENT", "test")
+# Deterministic pepper for HMAC-SHA-256 PII scrubbing during tests so the
+# expected hash is reproducible across runs. Production sets this to a real
+# secret via the Railway environment.
+os.environ.setdefault("PII_HASH_PEPPER", "test-pepper-deterministic-7e8f2a")
 
 import pytest
 import pytest_asyncio
