@@ -15,6 +15,12 @@ class Flight(Base):
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     unit_id = Column(String, ForeignKey("units.id"), nullable=False)
+    # BE-3.2: client-generated stable identifier (UUID string from the iPad
+    # Flight model's @Attribute(.unique) id). Used as the dedup key for
+    # repeat submissions; nullable for transitional support of older payloads
+    # that don't include it yet. A unique partial index on
+    # (unit_id, client_flight_id) belongs with BE-0 (Alembic baseline).
+    client_flight_id = Column(String, index=True)
 
     # Flight information (PII fields - will be sanitized for historical data)
     flight_date = Column(DateTime, nullable=False)

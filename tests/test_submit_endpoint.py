@@ -204,6 +204,129 @@ async def test_submit_redacts_crew_member_names(
     )
 
 
+# ── BE-3.2: dedup must use client-supplied flightId, not weak (callsign+date) key ──
+
+@pytest.mark.asyncio
+async def test_submit_with_same_flight_id_updates_existing(
+    client, db_session: Session, sample_unit: Unit
+):
+    """Two submits with the same flightId update the single Flight, even if
+    other fields differ. Proves dedup keys off the client-generated id."""
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    flight_id = "11111111-1111-1111-1111-111111111111"
+
+    p1 = _valid_submit_payload(sample_unit.id)
+    p1["flightData"]["flightId"] = flight_id
+    p1["riskData"]["totalScore"] = 5
+    r1 = await client.post(
+        "/api/v1/orm/submit",
+        json=p1,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert r1.status_code == 200, r1.text
+
+    p2 = _valid_submit_payload(sample_unit.id)
+    p2["flightData"]["flightId"] = flight_id
+    p2["riskData"]["totalScore"] = 17
+    r2 = await client.post(
+        "/api/v1/orm/submit",
+        json=p2,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["action"] == "updated"
+
+    flights = db_session.query(Flight).filter(Flight.unit_id == sample_unit.id).all()
+    assert len(flights) == 1, f"expected 1 Flight after dedup, got {len(flights)}"
+    assert flights[0].total_risk_score == 17
+
+
+@pytest.mark.asyncio
+async def test_submit_with_different_flight_ids_creates_separate_records(
+    client, db_session: Session, sample_unit: Unit
+):
+    """Two distinct flightIds in the same Unit on the same day with the same
+    callsign must produce two Flights. This is the regression the audit
+    flagged — the weak (callsign+date+unit) dedup would collapse these."""
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+
+    p1 = _valid_submit_payload(sample_unit.id)
+    p1["flightData"]["flightId"] = "22222222-2222-2222-2222-222222222222"
+    r1 = await client.post(
+        "/api/v1/orm/submit",
+        json=p1,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["action"] == "created"
+
+    p2 = _valid_submit_payload(sample_unit.id)
+    p2["flightData"]["flightId"] = "33333333-3333-3333-3333-333333333333"
+    # Same callsign + date + unit as p1, only flightId differs.
+    r2 = await client.post(
+        "/api/v1/orm/submit",
+        json=p2,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["action"] == "created"
+
+    flights = db_session.query(Flight).filter(Flight.unit_id == sample_unit.id).all()
+    assert len(flights) == 2, (
+        f"expected 2 Flights for distinct flightIds; got {len(flights)} "
+        "(weak dedup may have collapsed them — audit finding 2)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_without_flight_id_falls_back_to_callsign_date_unit(
+    client, db_session: Session, sample_unit: Unit
+):
+    """Transitional: payloads without flightId (older clients) still dedup
+    on callsign+date+unit. Removed once CL-1.1 ships."""
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+
+    p1 = _valid_submit_payload(sample_unit.id)
+    # No flightId in p1 or p2.
+    r1 = await client.post(
+        "/api/v1/orm/submit",
+        json=p1,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert r1.status_code == 200, r1.text
+
+    p2 = _valid_submit_payload(sample_unit.id)
+    p2["riskData"]["totalScore"] = 22
+    r2 = await client.post(
+        "/api/v1/orm/submit",
+        json=p2,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["action"] == "updated"
+
+    flights = db_session.query(Flight).filter(Flight.unit_id == sample_unit.id).all()
+    assert len(flights) == 1, f"expected fallback dedup; got {len(flights)} flights"
+
+
+@pytest.mark.asyncio
+async def test_submit_persists_client_flight_id(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    flight_id = "44444444-4444-4444-4444-444444444444"
+    payload = _valid_submit_payload(sample_unit.id)
+    payload["flightData"]["flightId"] = flight_id
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=payload,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.unit_id == sample_unit.id).one()
+    assert flight.client_flight_id == flight_id
+
+
 # ── BE-3.1: PII must not leak through JSON snapshot fields or read responses ──
 
 @pytest.mark.asyncio

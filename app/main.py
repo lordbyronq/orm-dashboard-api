@@ -468,14 +468,18 @@ async def submit_orm(
                 last_updated=datetime.utcnow()
             ))
 
-        # Check for existing flight with same callsign + date + unit.
-        # BE-3: aircraft_commander is intentionally NOT part of the dedup key —
-        # it is scrubbed to "[REDACTED]" on first submit and so cannot be
-        # equality-matched on subsequent submits. callsign+date+unit is enough
-        # in practice (a single callsign in a Unit on a given day = same Flight).
+        # Dedup strategy:
+        # 1. Preferred (BE-3.2): client-supplied flightId from flightData.flightId.
+        #    The iPad's Flight model has a stable UUID; using it eliminates the
+        #    audit's "two same-day flights silently collapse" risk.
+        # 2. Fallback (transitional): callsign + day + unit. Used until every
+        #    iPad client ships CL-1.1; should be removed once telemetry shows
+        #    every submit carries flightId.
         from datetime import timedelta
         date_start = flight_date.replace(hour=0, minute=0, second=0, microsecond=0)
         date_end = date_start + timedelta(days=1)
+
+        client_flight_id = (flight_data.get("flightId") or "").strip() or None
 
         # Capture raw PII before scrubbing — we need it to write pii_vault rows.
         raw_aircraft_commander = aircraft_commander
@@ -486,12 +490,18 @@ async def submit_orm(
         # scalars (callsign, scores, etc.) and is never persisted as-is.
         sanitized_orm_data = sanitize_payload(orm_data)
 
-        existing_flight = db.query(Flight).filter(
-            Flight.callsign == callsign,
-            Flight.flight_date >= date_start,
-            Flight.flight_date < date_end,
-            Flight.unit_id == unit_id
-        ).first()
+        if client_flight_id:
+            existing_flight = db.query(Flight).filter(
+                Flight.unit_id == unit_id,
+                Flight.client_flight_id == client_flight_id,
+            ).first()
+        else:
+            existing_flight = db.query(Flight).filter(
+                Flight.callsign == callsign,
+                Flight.flight_date >= date_start,
+                Flight.flight_date < date_end,
+                Flight.unit_id == unit_id
+            ).first()
 
         if existing_flight:
             # Update existing flight - capture previous state for history
@@ -569,6 +579,7 @@ async def submit_orm(
             # pii_vault below (BE-3).
             new_flight = Flight(
                 unit_id=unit_id,
+                client_flight_id=client_flight_id,
                 flight_date=flight_date,
                 aircraft_commander=REDACTED_MARKER,
                 callsign=callsign,
