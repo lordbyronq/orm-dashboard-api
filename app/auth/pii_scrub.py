@@ -15,8 +15,10 @@ pepper would defeat the privacy contract.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -24,6 +26,44 @@ from ..config import settings
 from ..models import PIIVault
 
 REDACTED_MARKER = "[REDACTED]"
+
+
+def sanitize_payload(orm_data: dict) -> dict:
+    """Return a deep-copy of an /orm/submit payload with PII fields redacted.
+
+    Replaces ``flightData.aircraftCommander``, ``flightData.tailNumber``, and
+    every ``crewData.crewMembers[].name`` with REDACTED_MARKER. The original
+    payload is not mutated. Used by submit_orm to derive what's safe to
+    persist into ``Flight.orm_matrix_snapshot`` and ``FlightHistory.flight_snapshot``
+    (BE-3.1 — closes the GET /flights/{id} leak the audit found).
+    """
+    if not isinstance(orm_data, dict):
+        return orm_data
+    sanitized = copy.deepcopy(orm_data)
+    flight_data = sanitized.get("flightData")
+    if isinstance(flight_data, dict):
+        if "aircraftCommander" in flight_data:
+            flight_data["aircraftCommander"] = REDACTED_MARKER
+        if "tailNumber" in flight_data:
+            flight_data["tailNumber"] = REDACTED_MARKER
+    crew_data = sanitized.get("crewData")
+    if isinstance(crew_data, dict):
+        members = crew_data.get("crewMembers")
+        if isinstance(members, list):
+            for member in members:
+                if isinstance(member, dict) and "name" in member:
+                    member["name"] = REDACTED_MARKER
+    return sanitized
+
+
+def sanitize_crew_member(member: Any) -> Any:
+    """Return a deep-copy of a single crew member dict with ``name`` redacted."""
+    if not isinstance(member, dict):
+        return member
+    sanitized = copy.deepcopy(member)
+    if "name" in sanitized:
+        sanitized["name"] = REDACTED_MARKER
+    return sanitized
 
 
 class PIIScrubError(RuntimeError):

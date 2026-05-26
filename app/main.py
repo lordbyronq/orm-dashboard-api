@@ -18,7 +18,7 @@ from .models import Base, Flight, Unit, User, SeverityLevel, FlightHazard, CrewM
 from .config import settings
 from .auth.workos_auth import callback, login, logout, me, require_auth, AuthenticatedUser
 from .auth.ingest_key import require_ingest_key, verify_ingest_key
-from .auth.pii_scrub import REDACTED_MARKER, scrub_pii_field
+from .auth.pii_scrub import REDACTED_MARKER, sanitize_crew_member, sanitize_payload, scrub_pii_field
 
 logger = logging.getLogger(__name__)
 
@@ -481,6 +481,11 @@ async def submit_orm(
         raw_aircraft_commander = aircraft_commander
         raw_tail_number = flight_data.get("tailNumber", "")
 
+        # BE-3.1: derive a sanitized payload ONCE, use it for every JSON blob
+        # persisted below. The raw `orm_data` is only used to read non-PII
+        # scalars (callsign, scores, etc.) and is never persisted as-is.
+        sanitized_orm_data = sanitize_payload(orm_data)
+
         existing_flight = db.query(Flight).filter(
             Flight.callsign == callsign,
             Flight.flight_date >= date_start,
@@ -508,7 +513,7 @@ async def submit_orm(
             existing_flight.last_edited = datetime.utcnow()
             existing_flight.template_version = worksheet_version
             existing_flight.submitted_at = submitted_at
-            existing_flight.orm_matrix_snapshot = orm_data
+            existing_flight.orm_matrix_snapshot = sanitized_orm_data
 
             # Capture new values for history
             new_values = {
@@ -529,7 +534,7 @@ async def submit_orm(
                 change_description=f"Flight {callsign} updated via mobile app submission",
                 previous_values=previous_values,
                 new_values=new_values,
-                flight_snapshot=orm_data
+                flight_snapshot=sanitized_orm_data
             )
             db.add(flight_history)
 
@@ -578,10 +583,8 @@ async def submit_orm(
                 template_version=worksheet_version,
                 submitted_at=submitted_at,
                 is_pii_scrubbed=True,
-                # NOTE: orm_matrix_snapshot still receives the raw payload, which
-                # contains the raw PII strings. Scrubbing the JSON blob is left
-                # to a follow-up ticket; the public read columns are already safe.
-                orm_matrix_snapshot=orm_data
+                # BE-3.1: sanitized snapshot only — raw PII never lands here.
+                orm_matrix_snapshot=sanitized_orm_data
             )
 
             db.add(new_flight)
@@ -618,9 +621,8 @@ async def submit_orm(
                     "is_approved": new_flight.is_approved,
                     "crew_count": new_flight.crew_count
                 },
-                # NOTE: flight_snapshot still receives the raw payload. Same
-                # follow-up ticket as orm_matrix_snapshot above.
-                flight_snapshot=orm_data
+                # BE-3.1: sanitized snapshot only — raw PII never lands here.
+                flight_snapshot=sanitized_orm_data
             )
             db.add(flight_history)
 
@@ -657,10 +659,9 @@ async def submit_orm(
                 name=REDACTED_MARKER if raw_crew_name else "",
                 total_score=crew_member.get("riskScore", 0),
                 risk_level=SeverityLevel.HIGH if crew_member.get("hasHighRiskFactors", False) else SeverityLevel.LOW,
-                # NOTE: responses receives the raw crew_member dict (which still
-                # contains the raw name). Scrubbing the JSON blob is left to a
-                # follow-up ticket; the public name column is already safe.
-                responses=crew_member
+                # BE-3.1: store a sanitized copy of the crew dict — `name` is
+                # redacted at write time so the JSON column never holds raw PII.
+                responses=sanitize_crew_member(crew_member)
             )
             db.add(crew_record)
 

@@ -19,7 +19,42 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.auth.ingest_key import mint_ingest_key
-from app.models import CrewMember, Flight, PIIVault, Unit
+from app.models import CrewMember, Flight, FlightHistory, PIIVault, Unit
+
+
+# BE-3.1 test fixtures: a known PII bundle that should never appear in any
+# persisted JSON blob or any API response body. Each value is a long,
+# distinctive string so substring matching is unambiguous.
+_RAW_COMMANDER = "Capt-PII-DO-NOT-LEAK-aircraftCommander-xY9z"
+_RAW_TAIL = "AF1-PII-DO-NOT-LEAK-tailNumber-7Q4w"
+_RAW_CREW_A = "Lt-PII-DO-NOT-LEAK-crewName-Alpha-3kP2"
+_RAW_CREW_B = "Cpt-PII-DO-NOT-LEAK-crewName-Bravo-9wM5"
+_ALL_RAW_PII = (_RAW_COMMANDER, _RAW_TAIL, _RAW_CREW_A, _RAW_CREW_B)
+
+
+def _pii_loaded_payload(payload_unit_id: str = "ea37b_55ecg") -> dict:
+    """A submit payload with the four known PII values planted in."""
+    payload = _valid_submit_payload(payload_unit_id=payload_unit_id)
+    payload["flightData"]["aircraftCommander"] = _RAW_COMMANDER
+    payload["flightData"]["tailNumber"] = _RAW_TAIL
+    payload["crewData"] = {
+        "crewCount": 2,
+        "crewMembers": [
+            {"name": _RAW_CREW_A, "riskScore": 3, "hasHighRiskFactors": False},
+            {"name": _RAW_CREW_B, "riskScore": 5, "hasHighRiskFactors": True},
+        ],
+    }
+    return payload
+
+
+def _assert_no_raw_pii(blob, *, context: str) -> None:
+    """Stringify any persisted/returned blob and assert no raw PII substrings."""
+    import json as _json
+    serialized = blob if isinstance(blob, str) else _json.dumps(blob, default=str)
+    for raw in _ALL_RAW_PII:
+        assert raw not in serialized, (
+            f"raw PII leak in {context}: found '{raw}' in:\n{serialized[:500]}"
+        )
 
 
 def _valid_submit_payload(payload_unit_id: str = "ea37b_55ecg") -> dict:
@@ -167,6 +202,80 @@ async def test_submit_redacts_crew_member_names(
         .count()
         == 2
     )
+
+
+# ── BE-3.1: PII must not leak through JSON snapshot fields or read responses ──
+
+@pytest.mark.asyncio
+async def test_persisted_orm_matrix_snapshot_has_no_raw_pii(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=_pii_loaded_payload(sample_unit.id),
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.callsign == "TEST01").one()
+    _assert_no_raw_pii(flight.orm_matrix_snapshot, context="Flight.orm_matrix_snapshot")
+
+
+@pytest.mark.asyncio
+async def test_persisted_flight_snapshot_has_no_raw_pii(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=_pii_loaded_payload(sample_unit.id),
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.callsign == "TEST01").one()
+    history = (
+        db_session.query(FlightHistory)
+        .filter(FlightHistory.flight_id == flight.id)
+        .one()
+    )
+    _assert_no_raw_pii(history.flight_snapshot, context="FlightHistory.flight_snapshot")
+
+
+@pytest.mark.asyncio
+async def test_persisted_crew_responses_has_no_raw_name(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=_pii_loaded_payload(sample_unit.id),
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    flight = db_session.query(Flight).filter(Flight.callsign == "TEST01").one()
+    crew = db_session.query(CrewMember).filter(CrewMember.flight_id == flight.id).all()
+    assert len(crew) == 2
+    for member in crew:
+        _assert_no_raw_pii(member.responses, context="CrewMember.responses")
+
+
+@pytest.mark.asyncio
+async def test_flight_detail_response_body_has_no_raw_pii(
+    client, db_session: Session, sample_unit: Unit
+):
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    submit = await client.post(
+        "/api/v1/orm/submit",
+        json=_pii_loaded_payload(sample_unit.id),
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert submit.status_code == 200, submit.text
+    flight_id = submit.json()["flight_id"]
+
+    detail = await client.get(f"/api/v1/flights/{flight_id}")
+    assert detail.status_code == 200, detail.text
+    # The full response text is the leak surface; substring-check it.
+    _assert_no_raw_pii(detail.text, context="GET /api/v1/flights/{id} body")
 
 
 @pytest.mark.asyncio
