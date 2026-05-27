@@ -204,6 +204,33 @@ async def test_submit_redacts_crew_member_names(
     )
 
 
+# ── BE-2.1: client payload cannot rename a Unit ──
+
+@pytest.mark.asyncio
+async def test_submit_does_not_rename_unit(
+    client, db_session: Session, sample_unit: Unit
+):
+    """A submit payload with a different unitName must not overwrite the
+    canonical Unit.name. Unit metadata is admin-managed (BE-6 territory),
+    not client-controlled."""
+    original_name = sample_unit.name
+    _, cleartext = mint_ingest_key(db_session, sample_unit.id)
+    payload = _valid_submit_payload(sample_unit.id)
+    payload["unitData"]["unitName"] = "HACKED_BY_ROGUE_DEVICE"
+    response = await client.post(
+        "/api/v1/orm/submit",
+        json=payload,
+        headers={"Authorization": f"Bearer {cleartext}"},
+    )
+    assert response.status_code == 200, response.text
+    db_session.expire_all()  # ensure we read from DB, not session cache
+    unit_after = db_session.query(Unit).filter(Unit.id == sample_unit.id).one()
+    assert unit_after.name == original_name, (
+        f"Unit name was renamed by client payload: {unit_after.name!r} "
+        f"(expected unchanged {original_name!r})"
+    )
+
+
 # ── BE-3.2: dedup must use client-supplied flightId, not weak (callsign+date) key ──
 
 @pytest.mark.asyncio

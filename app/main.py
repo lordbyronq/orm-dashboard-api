@@ -455,16 +455,18 @@ async def submit_orm(
         submitted_at = datetime.fromisoformat(approval_data.get("submissionDate", datetime.utcnow().isoformat()).replace("Z", "+00:00"))
         risk_tier_key = str(risk_data.get("riskTier", "low")).lower()
 
-        # Mobile submissions are the source of truth for demo data. Ensure the
-        # unit exists so dashboard filters and future joins work immediately.
+        # BE-2.1: Unit metadata is admin-managed (BE-6 territory). The client
+        # payload is NOT allowed to rename the Unit — that's an explicit
+        # privilege boundary, mirroring how unit_id is taken from the key.
+        # An ingest key always resolves to an existing Unit (otherwise
+        # require_ingest_key would have raised 401), so the upsert below is
+        # defensive only; the auto-create branch should be unreachable in
+        # practice.
         unit = db.query(Unit).filter(Unit.id == unit_id).first()
-        if unit:
-            unit.name = unit_name
-            unit.last_updated = datetime.utcnow()
-        else:
+        if unit is None:
             db.add(Unit(
                 id=unit_id,
-                name=unit_name,
+                name=ingest_unit.name or unit_id,
                 last_updated=datetime.utcnow()
             ))
 
