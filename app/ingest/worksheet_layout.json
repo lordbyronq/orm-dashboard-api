@@ -1,0 +1,32 @@
+{
+  "platform": "EA-37B",
+  "headerLabels": {
+    "callsign": "Callsign",
+    "aircraftCommander": "Aircraft Commander",
+    "tailNumber": "Tail #",
+    "itinerary": "Itinerary",
+    "dateAccomplished": "DATE ACCOMPLISHED:"
+  },
+  "categoryLabels": ["Mission Planning", "Environment", "Crew/Aircraft", "Human"],
+  "optionColumns": { "0": "B", "1": "C", "2": "D", "3": "E" },
+  "scoreColumns": ["F", "G", "H", "I", "J", "K", "L", "M"],
+  "totalRowLabel": "TOTAL:",
+  "approvalLabel": "Approval:",
+  "crewBlock": {
+    "headerLabel": "Name",
+    "nameColumn": "E",
+    "scoreColumn": "G",
+    "levelColumn": "H",
+    "showColumn": "I"
+  },
+  "categoryAliases": { "Human": "Human Factors" },
+  "hazardAliases": {
+    "Night Departures/Arrivals (not including multiple IFR/VFR patterns)": "Night Departures/Arrivals"
+  },
+  "riskBands": [
+    { "tier": "low", "min": 0, "max": 9 },
+    { "tier": "medium", "min": 10, "max": 18 },
+    { "tier": "high", "min": 19, "max": 29 },
+    { "tier": "extreme", "min": 30, "max": 9999 }
+  ]
+}
